@@ -1,3 +1,6 @@
+import csv
+import os
+import statistics
 from flask import Flask, render_template, request, jsonify
 
 app = Flask(__name__)
@@ -10,6 +13,8 @@ JANTRI_DEFAULTS = {
     "Vadodara": 2780,
     "Rajkot": 2410
 }
+
+DATASET_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "advanced_property_price_dataset.csv")
 
 # Load ML assets safely with failover support
 HAS_ML = False
@@ -32,21 +37,120 @@ try:
 except ImportError as e:
     print(f"[ML Info] Package pandas/numpy/joblib not found. Using fallback mathematical estimation: {e}")
 
+
+def load_dataset_records():
+    """Load property records from the local CSV dataset."""
+    records = []
+    if not os.path.exists(DATASET_PATH):
+        return records
+    with open(DATASET_PATH, mode='r', encoding='utf-8', newline='') as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            records.append({
+                'property_id': row['property_id'],
+                'district': row['district'],
+                'jantri_rate_per_sqft': round(float(row['jantri_rate_per_sqft']), 2),
+                'total_sqft': int(float(row['total_sqft'])),
+                'bhk': int(float(row['bhk'])),
+                'furnished_status': int(float(row['furnished_status'])),
+                'age_of_building_years': int(float(row['age_of_building_years'])),
+                'lift_available': int(float(row['lift_available'])),
+                'floor_no': int(float(row['floor_no'])),
+                'price_lakhs': round(float(row['price_lakhs']), 2),
+            })
+    return records
+
+
+def build_market_summary(records, district_filter=None, bhk_filter=None):
+    """Compute district-level aggregations and filtered comparable listings."""
+    by_district = {}
+    for rec in records:
+        by_district.setdefault(rec['district'], []).append(rec)
+
+    district_stats = []
+    for dist in sorted(by_district.keys()):
+        rows = by_district[dist]
+        prices = [r['price_lakhs'] for r in rows]
+        areas = [r['total_sqft'] for r in rows]
+        jantris = [r['jantri_rate_per_sqft'] for r in rows]
+        ppsf = [(r['price_lakhs'] * 100000.0) / r['total_sqft'] for r in rows if r['total_sqft'] > 0]
+        district_stats.append({
+            'district': dist,
+            'count': len(rows),
+            'default_jantri': JANTRI_DEFAULTS.get(dist, 3000),
+            'avg_price_lakhs': round(statistics.mean(prices), 2),
+            'median_price_lakhs': round(statistics.median(prices), 2),
+            'min_price_lakhs': round(min(prices), 2),
+            'max_price_lakhs': round(max(prices), 2),
+            'avg_sqft': round(statistics.mean(areas)),
+            'avg_jantri': round(statistics.mean(jantris)),
+            'avg_price_per_sqft': round(statistics.mean(ppsf)) if ppsf else 0
+        })
+
+    filtered = records
+    if district_filter and district_filter != 'All':
+        filtered = [r for r in filtered if r['district'] == district_filter]
+    if bhk_filter and bhk_filter != 'All':
+        try:
+            bhk_int = int(bhk_filter)
+            filtered = [r for r in filtered if r['bhk'] == bhk_int]
+        except ValueError:
+            pass
+
+    feature_importances = []
+    if HAS_ML and hasattr(model, 'feature_importances_'):
+        names = list(getattr(model, 'feature_names_in_', [
+            'district', 'jantri_rate_per_sqft', 'total_sqft', 'bhk',
+            'furnished_status', 'age_of_building_years', 'lift_available', 'floor_no'
+        ]))
+        label_map = {
+            'total_sqft': 'Total Area (SqFt)',
+            'jantri_rate_per_sqft': 'Zone Jantri Rate',
+            'district': 'Municipal District',
+            'age_of_building_years': 'Building Age',
+            'bhk': 'Room Format (BHK)',
+            'floor_no': 'Floor Level',
+            'lift_available': 'Elevator Availability',
+            'furnished_status': 'Furnishing Status'
+        }
+        for name, imp in zip(names, model.feature_importances_):
+            feature_importances.append({
+                'feature': str(name),
+                'label': label_map.get(str(name), str(name)),
+                'importance_pct': round(float(imp) * 100.0, 2)
+            })
+        feature_importances.sort(key=lambda x: x['importance_pct'], reverse=True)
+
+    return {
+        'total_records': len(records),
+        'filtered_count': len(filtered),
+        'district_stats': district_stats,
+        'records': filtered[:100],
+        'model_info': {
+            'has_ml': HAS_ML,
+            'model_type': type(model).__name__ if HAS_ML else 'Heuristic Fallback',
+            'n_estimators': int(getattr(model, 'n_estimators', 0)) if HAS_ML else 0,
+            'feature_importances': feature_importances
+        }
+    }
+
+
 @app.route('/')
 def home():
-    return render_template('index.html', districts=districts)
+    return render_template('index.html', districts=districts, has_ml=HAS_ML)
+
 
 @app.route('/debug_log', methods=['POST'])
 def debug_log():
     try:
-        from flask import request
-        data = request.get_json()
+        data = request.get_json() or {}
         log_msg = data.get('log', '')
         with open('js_debug.log', 'a', encoding='utf-8') as f:
             f.write(log_msg + '\n')
         return jsonify({'success': True})
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)})
+
 
 @app.route('/get_jantri', methods=['GET'])
 def get_jantri():
@@ -55,6 +159,19 @@ def get_jantri():
     default_rate = JANTRI_DEFAULTS.get(district, 3000)
     return jsonify({'default_jantri': default_rate})
 
+
+@app.route('/api/market-data', methods=['GET'])
+def api_market_data():
+    try:
+        district_filter = request.args.get('district', 'All')
+        bhk_filter = request.args.get('bhk', 'All')
+        records = load_dataset_records()
+        summary = build_market_summary(records, district_filter=district_filter, bhk_filter=bhk_filter)
+        return jsonify({'success': True, **summary})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+
 @app.after_request
 def add_header(response):
     response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, post-check=0, pre-check=0, max-age=0'
@@ -62,33 +179,61 @@ def add_header(response):
     response.headers['Expires'] = '-1'
     return response
 
+
 @app.route('/predict', methods=['POST'])
 def predict():
     try:
-        data = request.get_json()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({'success': False, 'error': 'Invalid JSON request payload.'}), 400
+
         print(f"[BACKEND] Predict payload: {data}")
-        
+
         district_name = data.get('district')
-        jantri = float(data.get('jantri'))
-        sqft = float(data.get('sqft'))
-        bhk = int(data.get('bhk'))
-        furnishing_tier = int(data.get('furnishing_status')) # 0=Unfurnished, 1=Semi-Furnished, 2=Fully Furnished
-        age = int(data.get('age'))
-        has_lift = int(data.get('lift'))
-        floor = int(data.get('floor'))
-        construction_status = data.get('construction_status') # 'ready' or 'under_construction'
-        
+        if district_name not in districts:
+            return jsonify({'success': False, 'error': 'Please select a supported Gujarat municipal district.'}), 400
+
+        try:
+            jantri = float(data.get('jantri'))
+            sqft = float(data.get('sqft'))
+            bhk = int(data.get('bhk'))
+            furnishing_tier = int(data.get('furnishing_status'))  # 0=Unfurnished, 1=Semi-Furnished, 2=Fully Furnished
+            age = int(data.get('age'))
+            has_lift = int(data.get('lift'))
+            floor = int(data.get('floor'))
+        except (TypeError, ValueError):
+            return jsonify({'success': False, 'error': 'All numeric property attributes must be valid numbers.'}), 400
+
+        construction_status = data.get('construction_status', 'ready')
+        if construction_status not in ('ready', 'under_construction'):
+            return jsonify({'success': False, 'error': 'Invalid construction status value.'}), 400
+
+        if not (500 <= jantri <= 50000):
+            return jsonify({'success': False, 'error': 'Zone Jantri rate must be between Rs 500 and Rs 50,000 per SqFt.'}), 400
+        if not (300 <= sqft <= 8000):
+            return jsonify({'success': False, 'error': 'Total area must be between 300 and 8,000 SqFt.'}), 400
+        if bhk not in (1, 2, 3, 4):
+            return jsonify({'success': False, 'error': 'Room configuration must be 1, 2, 3, or 4 BHK.'}), 400
+        if furnishing_tier not in (0, 1, 2):
+            return jsonify({'success': False, 'error': 'Invalid furnishing tier selection.'}), 400
+        if not (0 <= age <= 60):
+            return jsonify({'success': False, 'error': 'Building age must be between 0 and 60 years.'}), 400
+        if has_lift not in (0, 1):
+            return jsonify({'success': False, 'error': 'Invalid elevator availability flag.'}), 400
+        if not (1 <= floor <= 50):
+            return jsonify({'success': False, 'error': 'Floor level must be between 1 and 50.'}), 400
+
         if HAS_ML:
             # 1. Map text districts safely to matching model index arrays
             try:
                 encoded_dist = list(le_district.classes_).index(district_name)
-            except:
+            except ValueError:
                 encoded_dist = 0
-                
+
             # Translate the three UI choices into the binary status column the core model was trained on
             # 0 = Unfurnished/Semi, 1 = Premium Fully Furnished
             model_furnished_flag = 1 if furnishing_tier == 2 else 0
-            
+
             # 2. Package clean structured row for the ML model input matrix
             input_data = pd.DataFrame([{
                 'district': encoded_dist,
@@ -100,31 +245,35 @@ def predict():
                 'lift_available': has_lift,
                 'floor_no': floor
             }])
-            
+
             # 3. Pull model base structural value
             base_prediction = float(model.predict(input_data)[0])
         else:
             # Fallback heuristic calculation matching model behaviors:
             # base price correlates to Jantri * Area (divided by 1 Lakh to get valuation in Lakhs)
             base_prediction = (jantri * sqft / 100000) * 1.25
-            
+
             # Adjust based on structural details: BHK gives scaling modifier
             bhk_mod = 1.0 + (bhk - 2) * 0.15
             # Age depreciates valuation slightly
             age_mod = max(0.65, 1.0 - (age * 0.015))
-            
+
             base_prediction = base_prediction * bhk_mod * age_mod
-        
+
         # 4. FIXED INDEPENDENT MULTI-TIER INTERIOR PREMIUM RULES
         furniture_premium = 0.0
-        if furnishing_tier == 1: # Semi-Furnished Flat Package Addition
-            furniture_premium = 1.50 * bhk  # Scales cleanly by room index (e.g. ₹3 Lakhs for a 2BHK)
-        elif furnishing_tier == 2: # Premium Fully Furnished Flat Fixed Packages
-            if bhk == 1: furniture_premium = 2.50
-            elif bhk == 2: furniture_premium = 4.50
-            elif bhk == 3: furniture_premium = 6.50
-            else: furniture_premium = 9.00
-                
+        if furnishing_tier == 1:  # Semi-Furnished Flat Package Addition
+            furniture_premium = 1.50 * bhk  # Scales cleanly by room index (e.g. Rs 3 Lakhs for a 2BHK)
+        elif furnishing_tier == 2:  # Premium Fully Furnished Flat Fixed Packages
+            if bhk == 1:
+                furniture_premium = 2.50
+            elif bhk == 2:
+                furniture_premium = 4.50
+            elif bhk == 3:
+                furniture_premium = 6.50
+            else:
+                furniture_premium = 9.00
+
         # 5. Accessibility premium parameters
         lift_penalty = 0.0
         lift_premium = 0.0
@@ -135,21 +284,21 @@ def predict():
 
         # Aggregate inputs baseline price matrix
         calculated_price = base_prediction + lift_premium + furniture_premium + lift_penalty
-        
+
         # 6. DYNAMIC PIPELINE VALUE DEPRECIATION / FUTURE PREMIUM RULES
         appreciation_forecast = 0.0
-        project_note = "Ready to move asset footprint."
-        
+        project_note = "Ready-to-move residential property valuation."
+
         if construction_status == 'under_construction':
             # Properties under construction sell at a discount today but appreciate upon handover.
             # We apply an immediate risk reduction discount factor of 8% for buying early.
             calculated_price = calculated_price * 0.92
-            
+
             # Forecast the future finished valuation index over a baseline 3-year construction cycle
             # Real estate across prime Gujarat economic nodes appreciates at approximately 7.5% per annum compounds.
             future_compounded = calculated_price * ((1 + 0.075) ** 3)
             appreciation_forecast = future_compounded - calculated_price
-            project_note = "Future estimation model incorporates an 8% under-construction structural entry markdown."
+            project_note = "Under-construction estimate applies an 8% early-entry markdown and a 3-year appreciation projection at 7.5% p.a."
 
         # 7. Compute baseline legal valuation floor parameter via Jantri formulation
         jantri_floor_limit = (jantri * sqft / 100000)
@@ -158,6 +307,8 @@ def predict():
             calculated_price = jantri_floor_limit * 1.15
             safety_applied = True
 
+        rate_per_sqft = round((calculated_price * 100000.0) / sqft)
+
         return jsonify({
             'success': True,
             'final_price': round(calculated_price, 2),
@@ -165,12 +316,16 @@ def predict():
             'furniture_addon': round(furniture_premium, 2),
             'elevation_delta': round(lift_premium + lift_penalty, 2),
             'future_appreciation': round(appreciation_forecast, 2),
+            'jantri_floor_limit': round(jantri_floor_limit, 2),
+            'rate_per_sqft': rate_per_sqft,
             'project_note': project_note,
-            'safety_applied': safety_applied
+            'safety_applied': safety_applied,
+            'model_source': 'Random Forest Regressor' if HAS_ML else 'Mathematical Fallback'
         })
 
     except Exception as e:
-        return jsonify({'success': False, 'error': str(e)})
+        return jsonify({'success': False, 'error': str(e)}), 500
+
 
 if __name__ == '__main__':
     app.run(debug=True, port=5000)
