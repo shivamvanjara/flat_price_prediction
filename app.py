@@ -1,4 +1,5 @@
 import csv
+import json
 import os
 import statistics
 from flask import Flask, render_template, request, jsonify
@@ -14,28 +15,88 @@ JANTRI_DEFAULTS = {
     "Rajkot": 2410
 }
 
-DATASET_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "advanced_property_price_dataset.csv")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATASET_PATH = os.path.join(BASE_DIR, "advanced_property_price_dataset.csv")
+MODEL_PKL_PATH = os.path.join(BASE_DIR, "random_forest_house_model.pkl")
+ENCODER_PKL_PATH = os.path.join(BASE_DIR, "district_encoder.pkl")
+MODEL_JSON_PATH = os.path.join(BASE_DIR, "random_forest_model.json")
 
-# Load ML assets safely with failover support
+
+class JsonLabelEncoder:
+    """Lightweight label encoder loaded from exported JSON metadata."""
+    def __init__(self, classes):
+        self.classes_ = list(classes)
+
+
+class JsonRandomForestModel:
+    """Pure-Python evaluator for the trained scikit-learn RandomForestRegressor."""
+    def __init__(self, payload):
+        self.n_estimators = int(payload['n_estimators'])
+        self.feature_names_in_ = list(payload['feature_names'])
+        self.feature_importances_ = list(payload['feature_importances'])
+        self._trees = payload['trees']
+
+    def predict(self, rows):
+        results = []
+        for row in rows:
+            total = 0.0
+            for tree in self._trees:
+                node = 0
+                cl = tree['cl']
+                cr = tree['cr']
+                feat = tree['f']
+                th = tree['th']
+                while cl[node] != -1:
+                    if row[feat[node]] <= th[node]:
+                        node = cl[node]
+                    else:
+                        node = cr[node]
+                total += tree['v'][node]
+            results.append(total / self.n_estimators)
+        return results
+
+
+# Load ML assets safely with portable JSON fallback and heuristic failover
 HAS_ML = False
+ML_BACKEND = None
+ML_LOAD_ERROR = None
 model = None
 le_district = None
+pd = None
 districts = sorted(list(JANTRI_DEFAULTS.keys()))
 
 try:
-    import pandas as pd
-    import numpy as np
+    import pandas as pd_mod
     import joblib
+    pd = pd_mod
     try:
-        model = joblib.load('random_forest_house_model.pkl')
-        le_district = joblib.load('district_encoder.pkl')
+        model = joblib.load(MODEL_PKL_PATH)
+        le_district = joblib.load(ENCODER_PKL_PATH)
         districts = sorted(list(le_district.classes_))
         HAS_ML = True
-        print("[ML Core] Machine Learning Model loaded successfully.")
+        ML_BACKEND = "sklearn_pickle"
+        print("[ML Core] Machine Learning Model loaded successfully from pickle.")
     except Exception as e:
-        print(f"[ML Warning] ML Asset Loading Failure: {e}")
+        ML_LOAD_ERROR = f"Pickle load failed: {e}"
+        print(f"[ML Warning] {ML_LOAD_ERROR}")
 except ImportError as e:
-    print(f"[ML Info] Package pandas/numpy/joblib not found. Using fallback mathematical estimation: {e}")
+    ML_LOAD_ERROR = f"ML packages unavailable: {e}"
+    print(f"[ML Info] {ML_LOAD_ERROR}")
+
+if not HAS_ML and os.path.exists(MODEL_JSON_PATH):
+    try:
+        with open(MODEL_JSON_PATH, mode='r', encoding='utf-8') as f:
+            model_payload = json.load(f)
+        model = JsonRandomForestModel(model_payload)
+        le_district = JsonLabelEncoder(model_payload['classes'])
+        districts = sorted(list(le_district.classes_))
+        HAS_ML = True
+        ML_BACKEND = "json_random_forest"
+        ML_LOAD_ERROR = None
+        print("[ML Core] Machine Learning Model loaded successfully from portable JSON.")
+    except Exception as e:
+        ML_LOAD_ERROR = f"JSON model load failed: {e}"
+        print(f"[ML Warning] {ML_LOAD_ERROR}")
 
 
 def load_dataset_records():
@@ -128,9 +189,10 @@ def build_market_summary(records, district_filter=None, bhk_filter=None):
         'records': filtered[:100],
         'model_info': {
             'has_ml': HAS_ML,
-            'model_type': type(model).__name__ if HAS_ML else 'Heuristic Fallback',
+            'model_type': 'RandomForestRegressor' if HAS_ML else 'Heuristic Fallback',
             'n_estimators': int(getattr(model, 'n_estimators', 0)) if HAS_ML else 0,
-            'feature_importances': feature_importances
+            'feature_importances': feature_importances,
+            'load_error': ML_LOAD_ERROR
         }
     }
 
@@ -224,7 +286,6 @@ def predict():
             return jsonify({'success': False, 'error': 'Floor level must be between 1 and 50.'}), 400
 
         if HAS_ML:
-            # 1. Map text districts safely to matching model index arrays
             try:
                 encoded_dist = list(le_district.classes_).index(district_name)
             except ValueError:
@@ -234,37 +295,42 @@ def predict():
             # 0 = Unfurnished/Semi, 1 = Premium Fully Furnished
             model_furnished_flag = 1 if furnishing_tier == 2 else 0
 
-            # 2. Package clean structured row for the ML model input matrix
-            input_data = pd.DataFrame([{
-                'district': encoded_dist,
-                'jantri_rate_per_sqft': jantri,
-                'total_sqft': sqft,
-                'bhk': bhk,
-                'furnished_status': model_furnished_flag,
-                'age_of_building_years': age,
-                'lift_available': has_lift,
-                'floor_no': floor
-            }])
-
-            # 3. Pull model base structural value
-            base_prediction = float(model.predict(input_data)[0])
+            if ML_BACKEND == "sklearn_pickle" and pd is not None:
+                input_data = pd.DataFrame([{
+                    'district': encoded_dist,
+                    'jantri_rate_per_sqft': jantri,
+                    'total_sqft': sqft,
+                    'bhk': bhk,
+                    'furnished_status': model_furnished_flag,
+                    'age_of_building_years': age,
+                    'lift_available': has_lift,
+                    'floor_no': floor
+                }])
+                base_prediction = float(model.predict(input_data)[0])
+            else:
+                feature_row = [
+                    encoded_dist,
+                    jantri,
+                    sqft,
+                    bhk,
+                    model_furnished_flag,
+                    age,
+                    has_lift,
+                    floor
+                ]
+                base_prediction = float(model.predict([feature_row])[0])
         else:
-            # Fallback heuristic calculation matching model behaviors:
-            # base price correlates to Jantri * Area (divided by 1 Lakh to get valuation in Lakhs)
+            # Fallback heuristic calculation matching model behaviors
             base_prediction = (jantri * sqft / 100000) * 1.25
-
-            # Adjust based on structural details: BHK gives scaling modifier
             bhk_mod = 1.0 + (bhk - 2) * 0.15
-            # Age depreciates valuation slightly
             age_mod = max(0.65, 1.0 - (age * 0.015))
-
             base_prediction = base_prediction * bhk_mod * age_mod
 
-        # 4. FIXED INDEPENDENT MULTI-TIER INTERIOR PREMIUM RULES
+        # Fixed independent multi-tier interior premium rules
         furniture_premium = 0.0
-        if furnishing_tier == 1:  # Semi-Furnished Flat Package Addition
-            furniture_premium = 1.50 * bhk  # Scales cleanly by room index (e.g. Rs 3 Lakhs for a 2BHK)
-        elif furnishing_tier == 2:  # Premium Fully Furnished Flat Fixed Packages
+        if furnishing_tier == 1:
+            furniture_premium = 1.50 * bhk
+        elif furnishing_tier == 2:
             if bhk == 1:
                 furniture_premium = 2.50
             elif bhk == 2:
@@ -274,7 +340,7 @@ def predict():
             else:
                 furniture_premium = 9.00
 
-        # 5. Accessibility premium parameters
+        # Accessibility premium parameters
         lift_penalty = 0.0
         lift_premium = 0.0
         if floor > 3 and has_lift == 0:
@@ -282,25 +348,19 @@ def predict():
         elif has_lift == 1:
             lift_premium = 0.50 * floor
 
-        # Aggregate inputs baseline price matrix
         calculated_price = base_prediction + lift_premium + furniture_premium + lift_penalty
 
-        # 6. DYNAMIC PIPELINE VALUE DEPRECIATION / FUTURE PREMIUM RULES
+        # Dynamic pipeline value depreciation / future premium rules
         appreciation_forecast = 0.0
         project_note = "Ready-to-move residential property valuation."
 
         if construction_status == 'under_construction':
-            # Properties under construction sell at a discount today but appreciate upon handover.
-            # We apply an immediate risk reduction discount factor of 8% for buying early.
             calculated_price = calculated_price * 0.92
-
-            # Forecast the future finished valuation index over a baseline 3-year construction cycle
-            # Real estate across prime Gujarat economic nodes appreciates at approximately 7.5% per annum compounds.
             future_compounded = calculated_price * ((1 + 0.075) ** 3)
             appreciation_forecast = future_compounded - calculated_price
             project_note = "Under-construction estimate applies an 8% early-entry markdown and a 3-year appreciation projection at 7.5% p.a."
 
-        # 7. Compute baseline legal valuation floor parameter via Jantri formulation
+        # Baseline legal valuation floor parameter via Jantri formulation
         jantri_floor_limit = (jantri * sqft / 100000)
         safety_applied = False
         if calculated_price < jantri_floor_limit:
